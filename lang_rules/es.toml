@@ -80,8 +80,8 @@ substring_terms = [
     "muchas gracias", "por favor",
 ]
 whole_words = [
-    "también", "después", "cuando", "siempre", "ahora", "donde",
-    "porque", "aunque", "entonces", "todos", "todas", "hacer",
-    "hasta", "desde", "sobre", "entre", "pero", "español",
+    "los", "las", "unos", "unas", "para", "pero", "también", "después",
+    "cuando", "siempre", "ahora", "donde", "porque", "aunque", "entonces",
+    "todos", "todas", "hacer", "hasta", "desde", "sobre", "entre", "español",
     "española", "hola", "gracias",
 ]

@@ -292,6 +292,7 @@ struct ScriptStats {
     has_french_unique: bool,
     scand_ae_oe: usize,      // æ, ø
     scand_a_o_umlaut: usize, // ä, ö
+    scand_ring_a: usize,     // å, Å
 }
 
 /// Scan text and collect script and orthography statistics in a single pass.
@@ -470,6 +471,8 @@ fn scan_script_stats(text: &str, model: &CompiledDetectionModel) -> ScriptStats 
                 stats.scand_ae_oe += 1;
             } else if model.latin.is_scand_a_o_umlaut(c) {
                 stats.scand_a_o_umlaut += 1;
+            } else if matches!(c, 'å' | 'Å') {
+                stats.scand_ring_a += 1;
             }
         }
     }
@@ -501,6 +504,132 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 #[inline]
 fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|&p| text.starts_with(p))
+}
+/// Extracts clean natural text for language detection by stripping HTML tags,
+/// code blocks, inline code, and URLs, ensuring technical markup attributes do not
+/// skew language classification statistics.
+pub fn extract_natural_content_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('<') && !text.contains('`') && !text.contains("://") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Markdown code fence line ```lang\n or ```\n (strip fence delimiter, retain block contents)
+        if i + 2 < len && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+            i += 3;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Markdown inline code ` ... `
+        if bytes[i] == b'`' {
+            i += 1;
+            while i < len && bytes[i] != b'`' && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // HTML tags < ... >
+        if bytes[i] == b'<' {
+            let is_block_to_skip = starts_with_ascii_ci(&text[i..], "<script")
+                || starts_with_ascii_ci(&text[i..], "<style");
+
+            if is_block_to_skip {
+                let tag_name = if starts_with_ascii_ci(&text[i..], "<script") {
+                    "</script>"
+                } else {
+                    "</style>"
+                };
+
+                if let Some(close_pos) = text[i..].find(tag_name) {
+                    i += close_pos + tag_name.len();
+                    out.push(' ');
+                    continue;
+                }
+            }
+
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < len {
+                i = end + 1;
+                out.push(' ');
+                continue;
+            }
+        }
+
+        // URL scheme http:// or https:// or ftp://
+        if (i + 7 <= len && &bytes[i..i + 7] == b"http://")
+            || (i + 8 <= len && &bytes[i..i + 8] == b"https://")
+            || (i + 6 <= len && &bytes[i..i + 6] == b"ftp://")
+        {
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+                && bytes[i] != b'"'
+                && bytes[i] != b'\''
+            {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let trimmed = out.trim();
+    let letter_count = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    if letter_count >= 2 {
+        std::borrow::Cow::Owned(trimmed.to_string())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[inline]
+fn count_en_words(text: &str, latin: &super::detection_model::CompiledLatinDetection) -> usize {
+    let mut count = 0;
+    let mut word_start = None;
+    for (i, c) in text.char_indices() {
+        if c.is_alphabetic() {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+        } else if let Some(start) = word_start {
+            let word = &text[start..i];
+            word_start = None;
+            if latin.is_en_word(word) {
+                count += 1;
+            }
+        }
+    }
+    if let Some(start) = word_start {
+        let word = &text[start..];
+        if latin.is_en_word(word) {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Tier 0: Fast bypass for technical logs, CLI commands, HTTP messages, code snippets, and common greetings.
@@ -713,7 +842,6 @@ fn tier0_fast_bypass(text: &str) -> Option<&'static str> {
             || starts_with_ascii_ci(trimmed, "<html")
             || starts_with_ascii_ci(trimmed, "<script")
             || starts_with_ascii_ci(trimmed, "<style")
-            || starts_with_ascii_ci(trimmed, "<div")
         {
             return Some("en");
         }
@@ -728,17 +856,20 @@ pub fn detect_text_language_with_model_and_confidence(
     model: &CompiledDetectionModel,
 ) -> (&'static str, f32) {
     // -------------------------------------------------------------
-    // Tier 0: Fast bypass & noise filter
+    // Tier 0: Fast bypass & noise filter (raw text first)
     // -------------------------------------------------------------
     if let Some(bypass) = tier0_fast_bypass(text) {
         return (bypass, 1.0);
     }
 
-    let trimmed = text.trim();
+    let natural = extract_natural_content_for_detection(text);
+    let trimmed = natural.trim();
     if trimmed.is_empty() {
         return ("en", 0.0);
     }
-
+    if let Some(bypass) = tier0_fast_bypass(trimmed) {
+        return (bypass, 1.0);
+    }
     // -------------------------------------------------------------
     // Tier 1: Single-pass O(N) script & orthography scanning
     // -------------------------------------------------------------
@@ -823,7 +954,7 @@ pub fn detect_text_language_with_model_and_confidence(
         return ("zh-Hans", 1.0);
     }
     if stats.cyrillic > 0
-        && (stats.latin == 0 || stats.cyrillic >= stats.latin || stats.cyrillic * 2 >= stats.latin)
+        && (stats.cyrillic >= 4 || stats.latin == 0 || stats.cyrillic >= stats.latin || stats.cyrillic * 2 >= stats.latin)
     {
         // Serbian
         if stats.has_sr
@@ -971,11 +1102,11 @@ pub fn detect_text_language_with_model_and_confidence(
     if let Some(lang) = lookup_greeting(trimmed) {
         return (lang, 1.0);
     }
-
     // (B) Twin / near-relative language lexical discriminators
     if let Some(lang) = match_latin_lexical(trimmed, &model.latin) {
         return (lang, 1.0);
     }
+
     // Scandinavian disambiguation
     if stats.scand_ae_oe > 0 {
         if model
@@ -1011,7 +1142,6 @@ pub fn detect_text_language_with_model_and_confidence(
     {
         return ("sv", 1.0);
     }
-
     // -------------------------------------------------------------
     // Tier 4: Statistical 3-gram fallback (Whatlang)
     // -------------------------------------------------------------
@@ -1024,8 +1154,24 @@ pub fn detect_text_language_with_model_and_confidence(
         let code = whatlang_code_to_bcp47(info.lang().code());
         let mapped = map_detected_code_to_static(code);
         let conf = info.confidence() as f32;
+        let en_word_count = count_en_words(trimmed, &model.latin);
+        // Romance languages (fr/ca/es/pt/ro/it) statistical n-grams frequently misclassify
+        // English technical texts on pure ASCII inputs. If pure ASCII with no Romance diacritics
+        // and contains common English function words, route to English.
+        if matches!(mapped, "fr" | "ca" | "es" | "pt" | "ro" | "it")
+            && sample.is_ascii()
+            && !stats.has_french_unique
+            && en_word_count >= 1
+        {
+            return ("en", conf.max(0.85));
+        }
+
         let min_conf = if sample.is_ascii() && !info.is_reliable() {
-            0.25
+            if en_word_count >= 1 {
+                0.25
+            } else {
+                0.12
+            }
         } else {
             0.1
         };

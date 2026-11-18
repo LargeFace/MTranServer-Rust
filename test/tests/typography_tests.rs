@@ -442,6 +442,25 @@ fn test_format_french_spacing() {
     let macro_call = "println!(\"message\");";
     let formatted_macro = format_french_spacing(Cow::Borrowed(macro_call));
     assert_eq!(formatted_macro, "println!(\"message\")\u{202F};");
+
+    // Markdown table alignment row protection
+    let md_align = "|:---|:---:|:---|";
+    assert_eq!(format_french_spacing(Cow::Borrowed(md_align)), md_align);
+    let md_align_spaces = "| :--- | :---: | ---: |";
+    assert_eq!(format_french_spacing(Cow::Borrowed(md_align_spaces)), md_align_spaces);
+    let md_compact = "|:-|-:|";
+    assert_eq!(format_french_spacing(Cow::Borrowed(md_compact)), md_compact);
+
+    // Markdown table with content and alignment
+    let md_table = "| Col 1 | Col 2 |\n|:---|:---:|\n| Item | Val : 12:00 |\n";
+    let expected_md = "| Col 1 | Col 2 |\n|:---|:---:|\n| Item | Val\u{00A0}: 12:00 |\n";
+    assert_eq!(format_french_spacing(Cow::Borrowed(md_table)), expected_md);
+
+    // Ratios, time, and scope operator
+    assert_eq!(format_french_spacing(Cow::Borrowed("12:00")), "12:00");
+    assert_eq!(format_french_spacing(Cow::Borrowed("16:9")), "16:9");
+    assert_eq!(format_french_spacing(Cow::Borrowed("16 : 9")), "16 : 9");
+    assert_eq!(format_french_spacing(Cow::Borrowed("std::sync::Arc")), "std::sync::Arc");
 }
 
 #[test]

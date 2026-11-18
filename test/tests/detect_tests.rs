@@ -109,3 +109,29 @@ fn test_tier0_does_not_falsely_bypass_natural_language() {
     assert_eq!(detect_text_language("SELECT * FROM users WHERE id = 42;"), "en");
     assert_eq!(detect_text_language("Hello world!"), "en");
 }
+#[test]
+fn test_detection_quality_improvements() {
+    // 1. Chinese sentences with '铁' should not be detected as Japanese
+    let zh1 = "市轨道交通指挥中心宣布三条新建地下骨干地铁线今日正式开通试运营。";
+    assert_eq!(detect_text_language(zh1), "zh-Hans");
+    let zh2 = "买下那辆进口跑车简直需要砸锅卖铁和倾家荡产。";
+    assert_eq!(detect_text_language(zh2), "zh-Hans");
+
+    // 2. English technical sentences should not be misclassified as French
+    let en1 = "The database connection pool automatically recovers from transient network drops.";
+    assert_eq!(detect_text_language(en1), "en");
+    let en2 = "Static type checking prevents numerous common runtime errors during compilation.";
+    assert_eq!(detect_text_language(en2), "en");
+
+    // 3. Sentences with HTML tags / code blocks should correctly detect the natural language
+    let ru1 = "Установите HTTP-заголовок <span class=\"header\">Content-Type: application/json</span>.";
+    assert_eq!(detect_text_language(ru1), "ru");
+    let zh3 = "<p>定义服务接口路由处理函数：<code>async fn translate_handler(Json(req): Json<Request>) -> Result<...></code></p>";
+    assert_eq!(detect_text_language(zh3), "zh-Hans");
+    let de1 = "Der Rückgabetyp <code>Result<T, E></code> signalisiert Erfolg oder Fehler.";
+    assert_eq!(detect_text_language(de1), "de");
+    let s81 = "Run `systemctl status nginx` to inspect web server health.";
+    assert_eq!(detect_text_language(s81), "en");
+    let de2 = "Regierungsvertreter mahnten die *dringende Notwendigkeit* digitaler Reformen an.";
+    assert_eq!(detect_text_language(de2), "de");
+}

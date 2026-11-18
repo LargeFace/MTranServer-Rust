@@ -34,6 +34,15 @@ connectors = [
 ]
 
 [detection]
+whole_words = [
+    "the", "is", "are", "and", "of", "to", "in", "that", "it", "with",
+    "as", "for", "was", "on", "by", "this", "have", "from", "at", "or",
+    "which", "but", "not", "what", "all", "were", "when", "we", "there",
+    "can", "your", "has", "been", "will", "would", "their", "during",
+    "into", "about", "between", "through", "after", "before", "under", "above",
+    "over", "out", "up", "down", "so", "if", "then", "than", "each", "every",
+    "other", "some", "any", "no", "only", "more", "most",
+]
 greetings = [
     "good afternoon", "good evening", "good morning", "good night", "hello",
     "see you later", "thank you", "thanks",

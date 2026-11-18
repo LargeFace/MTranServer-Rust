@@ -153,6 +153,9 @@ pub struct CompiledLatinDetection {
     pub scand_da_terms: Box<[String]>,
     pub scand_sv_terms: Box<[String]>,
     pub scand_sv_words: Box<[String]>,
+    pub de_words: Box<[String]>,
+    pub es_words: Box<[String]>,
+    pub en_words: Box<[String]>,
     pub latin_lexical_words: Box<[(String, &'static str, usize)]>,
     pub latin_lexical_phrases: Box<[(String, &'static str, usize)]>,
 }
@@ -241,6 +244,48 @@ impl CompiledLatinDetection {
     pub fn is_scand_a_o_umlaut(&self, c: char) -> bool {
         self.scand_a_o_umlaut.binary_search(&c).is_ok()
     }
+
+    #[inline]
+    pub fn is_en_word(&self, w: &str) -> bool {
+        let mut buf = [0u8; 32];
+        if w.len() <= 32 && w.is_ascii() {
+            let b = &mut buf[..w.len()];
+            b.copy_from_slice(w.as_bytes());
+            b.make_ascii_lowercase();
+            let lower = unsafe { std::str::from_utf8_unchecked(b) };
+            self.en_words.binary_search_by(|probe| probe.as_str().cmp(lower)).is_ok()
+        } else {
+            self.en_words.binary_search_by(|probe| super::detect::cmp_ignore_unicode_case(probe.as_str(), w)).is_ok()
+        }
+    }
+
+    #[inline]
+    pub fn is_de_word(&self, w: &str) -> bool {
+        let mut buf = [0u8; 32];
+        if w.len() <= 32 && w.is_ascii() {
+            let b = &mut buf[..w.len()];
+            b.copy_from_slice(w.as_bytes());
+            b.make_ascii_lowercase();
+            let lower = unsafe { std::str::from_utf8_unchecked(b) };
+            self.de_words.binary_search_by(|probe| probe.as_str().cmp(lower)).is_ok()
+        } else {
+            self.de_words.binary_search_by(|probe| super::detect::cmp_ignore_unicode_case(probe.as_str(), w)).is_ok()
+        }
+    }
+
+    #[inline]
+    pub fn is_es_word(&self, w: &str) -> bool {
+        let mut buf = [0u8; 32];
+        if w.len() <= 32 && w.is_ascii() {
+            let b = &mut buf[..w.len()];
+            b.copy_from_slice(w.as_bytes());
+            b.make_ascii_lowercase();
+            let lower = unsafe { std::str::from_utf8_unchecked(b) };
+            self.es_words.binary_search_by(|probe| probe.as_str().cmp(lower)).is_ok()
+        } else {
+            self.es_words.binary_search_by(|probe| super::detect::cmp_ignore_unicode_case(probe.as_str(), w)).is_ok()
+        }
+    }
 }
 
 impl CompiledDetectionModel {
@@ -319,6 +364,11 @@ impl CompiledDetectionModel {
             chars.sort_unstable();
             chars.dedup();
             chars.into_boxed_slice()
+        };
+        let sort_words = |mut words: Vec<String>| -> Box<[String]> {
+            words.sort();
+            words.dedup();
+            words.into_boxed_slice()
         };
 
         // 2. CJK (Japanese unique Han characters, Kanji compound terms, and Chinese variant distinctive characters)
@@ -663,6 +713,12 @@ impl CompiledDetectionModel {
                 nl_terms.extend_from_slice(&det.substring_terms);
             }
         }
+        let mut en_words = Vec::new();
+        if let Some(prof) = profiles.get("en") {
+            if let Some(det) = &prof.detection {
+                en_words.extend_from_slice(&det.whole_words);
+            }
+        }
 
         let mut greetings = Vec::new();
         for (lang_code, prof) in profiles {
@@ -678,6 +734,7 @@ impl CompiledDetectionModel {
         }
         greetings.sort_by(|a, b| a.0.cmp(&b.0));
         greetings.dedup_by(|a, b| a.0 == b.0);
+
         let mut latin_lexical_words = Vec::new();
         let mut latin_lexical_phrases = Vec::new();
         let groups: &[(&[String], &'static str, usize)] = &[
@@ -739,6 +796,9 @@ impl CompiledDetectionModel {
             scand_da_terms: scand_da_terms.into_boxed_slice(),
             scand_sv_terms: scand_sv_terms.into_boxed_slice(),
             scand_sv_words: scand_sv_words.into_boxed_slice(),
+            de_words: sort_words(de_words),
+            es_words: sort_words(es_words),
+            en_words: sort_words(en_words),
 
             latin_lexical_words: latin_lexical_words.into_boxed_slice(),
             latin_lexical_phrases: latin_lexical_phrases.into_boxed_slice(),

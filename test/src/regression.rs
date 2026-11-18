@@ -60,8 +60,14 @@ pub fn save_cases(path: impl AsRef<Path>, cases: &[TestCase]) -> Result<(), Stri
     }
     let yaml = serde_yaml::to_string(cases)
         .map_err(|e| format!("Failed to serialize regression cases: {}", e))?;
-    fs::write(path, yaml.as_bytes())
-        .map_err(|e| format!("Failed to write regression cases to {:?}: {}", path, e))
+    let tmp_path = match path.file_name() {
+        Some(name) => path.with_file_name(format!("{}.tmp.{}", name.to_string_lossy(), std::process::id())),
+        None => path.with_extension("yml.tmp"),
+    };
+    fs::write(&tmp_path, yaml.as_bytes())
+        .map_err(|e| format!("Failed to write regression cases to {:?}: {}", tmp_path, e))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("Failed to replace regression cases at {:?}: {}", path, e))
 }
 
 /// Sets up global service configuration for testing.
@@ -152,28 +158,155 @@ pub fn mock_translate_case(target: &str, input: &str) -> String {
     format!("[{}:{}]", target, input.trim())
 }
 
-/// Re-translates all cases in `path` and updates `detected` and `output` fields in place.
-pub async fn update_cases_file(path: impl AsRef<Path>, use_mock: bool) -> Result<usize, String> {
+/// Configuration options for updating regression test cases.
+#[derive(Debug, Clone)]
+pub struct UpdateOptions {
+    /// Run with deterministic mock translation rather than real Marian models.
+    pub use_mock: bool,
+    /// Filter test cases by source language (e.g. "fr", "en", "zh-Hans").
+    pub lang: Option<String>,
+    /// Maximum number of matching test cases to process.
+    pub limit: Option<usize>,
+    /// Number of matching test cases to skip before processing.
+    pub offset: Option<usize>,
+    /// Interval of processed cases after which to save progress to disk.
+    /// Default is 20.
+    pub save_interval: usize,
+}
+
+impl Default for UpdateOptions {
+    fn default() -> Self {
+        Self {
+            use_mock: false,
+            lang: None,
+            limit: None,
+            offset: None,
+            save_interval: 20,
+        }
+    }
+}
+
+/// Re-translates matching cases in `path` according to `options` and updates
+/// `detected` and `output` fields in place, saving progress periodically.
+///
+/// Returns the number of test cases processed.
+pub async fn update_cases_file_with_options(
+    path: impl AsRef<Path>,
+    options: UpdateOptions,
+) -> Result<usize, String> {
     let path = path.as_ref();
     let mut cases = load_cases(path)?;
+    let total_cases = cases.len();
 
-    for case in &mut cases {
-        case.detected = detect_case_language(&case.input).await;
+    let matching_indices: Vec<usize> = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            options
+                .lang
+                .as_deref()
+                .is_none_or(|l| c.lang.eq_ignore_ascii_case(l.trim()))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let offset = options.offset.unwrap_or(0);
+    let target_indices: Vec<usize> = if offset >= matching_indices.len() {
+        Vec::new()
+    } else {
+        let after_offset = &matching_indices[offset..];
+        match options.limit {
+            Some(lim) => after_offset.iter().copied().take(lim).collect(),
+            None => after_offset.to_vec(),
+        }
+    };
+
+    let to_process = target_indices.len();
+    if to_process == 0 {
+        println!(
+            "No test cases matched the specified criteria (total in corpus: {}).",
+            total_cases
+        );
+        return Ok(0);
+    }
+
+    let save_interval = options.save_interval.max(1);
+    let mut updated_count = 0;
+
+    for (step, &case_idx) in target_indices.iter().enumerate() {
+        let input_preview: String = {
+            let flat: String = cases[case_idx]
+                .input
+                .chars()
+                .filter(|c| *c != '\n' && *c != '\r')
+                .collect();
+            if flat.chars().count() > 35 {
+                format!("{}...", flat.chars().take(35).collect::<String>())
+            } else {
+                flat
+            }
+        };
+
+        println!(
+            "[{}/{}] Translating case #{} [{}]: \"{}\"",
+            step + 1,
+            to_process,
+            case_idx + 1,
+            cases[case_idx].lang,
+            input_preview
+        );
+
+        let detected = detect_case_language(&cases[case_idx].input).await;
+        cases[case_idx].detected = detected;
+
         let mut outputs = BTreeMap::new();
+        let input = cases[case_idx].input.clone();
+        let src_lang = cases[case_idx].lang.clone();
+        let detected_lang = cases[case_idx].detected.clone();
+
         for &target in COMMON_LANGUAGES {
-            if target == case.lang || target == case.detected {
+            if target == src_lang || target == detected_lang {
                 continue;
             }
-            let translated = if use_mock {
-                mock_translate_case(target, &case.input)
+            let translated = if options.use_mock {
+                mock_translate_case(target, &input)
             } else {
-                translate_case(target, &case.input).await?
+                match translate_case(target, &input).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = save_cases(path, &cases);
+                        return Err(e);
+                    }
+                }
             };
             outputs.insert(target.to_string(), translated);
         }
-        case.output = outputs;
+        cases[case_idx].output = outputs;
+        updated_count += 1;
+
+        if (step + 1) % save_interval == 0 {
+            save_cases(path, &cases)?;
+            println!(
+                "  --> Saved checkpoint ({}/{} processed) to {:?}",
+                step + 1,
+                to_process,
+                path
+            );
+        }
     }
 
     save_cases(path, &cases)?;
-    Ok(cases.len())
+    Ok(updated_count)
+}
+
+/// Re-translates all cases in `path` and updates `detected` and `output` fields in place.
+pub async fn update_cases_file(path: impl AsRef<Path>, use_mock: bool) -> Result<usize, String> {
+    update_cases_file_with_options(
+        path,
+        UpdateOptions {
+            use_mock,
+            ..Default::default()
+        },
+    )
+    .await
 }

@@ -2635,6 +2635,95 @@ pub fn postprocess_typography<'a>(
     cur
 }
 
+/// End index of the line containing `i`, or end of byte slice.
+#[inline]
+fn is_in_markdown_table_separator_line(bytes: &[u8], i: usize) -> bool {
+    let mut start = i;
+    while start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' {
+        start -= 1;
+    }
+    let mut end = i;
+    while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+        end += 1;
+    }
+    let line = &bytes[start..end];
+    let mut has_hyphen = false;
+    let mut has_pipe_or_colon = false;
+    for &b in line {
+        match b {
+            b'|' | b':' => has_pipe_or_colon = true,
+            b'-' => has_hyphen = true,
+            b' ' | b'\t' => {},
+            _ => return false,
+        }
+    }
+    has_hyphen && has_pipe_or_colon
+}
+
+/// Checks if colon at `i` is part of Markdown table alignment syntax:
+/// e.g. `|:`, `:-`, `-:`, `:|`, surrounded by table column delimiters,
+/// or inside a Markdown table separator line.
+#[inline]
+fn is_markdown_table_colon(bytes: &[u8], i: usize) -> bool {
+    if i > 0 && matches!(bytes[i - 1], b'|' | b'-') {
+        return true;
+    }
+    if i + 1 < bytes.len() && matches!(bytes[i + 1], b'|' | b'-') {
+        return true;
+    }
+
+    // Check if on the same line, preceding non-whitespace is '|' or '-' AND next non-whitespace is '|' or '-'
+    let mut p = i;
+    while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b'\t') {
+        p -= 1;
+    }
+    let prev_char = if p > 0 && bytes[p - 1] != b'\n' && bytes[p - 1] != b'\r' {
+        Some(bytes[p - 1])
+    } else {
+        None
+    };
+
+    let mut n = i + 1;
+    while n < bytes.len() && (bytes[n] == b' ' || bytes[n] == b'\t') {
+        n += 1;
+    }
+    let next_char = if n < bytes.len() && bytes[n] != b'\n' && bytes[n] != b'\r' {
+        Some(bytes[n])
+    } else {
+        None
+    };
+
+    if let (Some(prev), Some(next)) = (prev_char, next_char) {
+        if matches!(prev, b'|' | b'-') && matches!(next, b'|' | b'-') {
+            return true;
+        }
+    }
+
+    is_in_markdown_table_separator_line(bytes, i)
+}
+
+/// Checks if colon at `i` is between digits representing time (12:00) or ratio (16:9, 16 : 9).
+#[inline]
+fn is_number_ratio_or_time_colon(bytes: &[u8], i: usize) -> bool {
+    if i > 0 && bytes[i - 1].is_ascii_digit() && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        return true;
+    }
+
+    let mut p = i;
+    while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b'\t') {
+        p -= 1;
+    }
+    let prev_is_digit = p > 0 && bytes[p - 1].is_ascii_digit();
+
+    let mut n = i + 1;
+    while n < bytes.len() && (bytes[n] == b' ' || bytes[n] == b'\t') {
+        n += 1;
+    }
+    let next_is_digit = n < bytes.len() && bytes[n].is_ascii_digit();
+
+    prev_is_digit && next_is_digit
+}
+
 #[inline]
 fn is_technical_or_code_punctuation(s: &str, i: usize, b: u8) -> bool {
     let bytes = s.as_bytes();
@@ -2698,6 +2787,46 @@ fn is_technical_or_code_punctuation(s: &str, i: usize, b: u8) -> bool {
             {
                 return true;
             }
+        }
+    } else if b == b':' {
+        // Scope resolution `::`
+        if (i > 0 && bytes[i - 1] == b':') || (i + 1 < len && bytes[i + 1] == b':') {
+            return true;
+        }
+
+        // URL scheme `://`
+        if i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+            return true;
+        }
+
+        // IPv6 bracket port `[...]:8080`
+        if is_bracket_port(bytes, i) {
+            return true;
+        }
+
+        // Pseudo-header at line head `Content-Type:`
+        if is_line_head_header(bytes, i) {
+            return true;
+        }
+
+        // Markdown table delimiter or alignment colons
+        if is_markdown_table_colon(bytes, i) {
+            return true;
+        }
+
+        // Numbers on both sides: time (12:00), ratio (16:9, 16 : 9)
+        if is_number_ratio_or_time_colon(bytes, i) {
+            return true;
+        }
+
+        // Alphanumeric before and digit after (e.g. `v1:2`, `RFC:1234`)
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+            return true;
+        }
+
+        // Hex digits on both sides (e.g. MAC address 00:1A:2B:3C:4D:5E)
+        if i > 0 && bytes[i - 1].is_ascii_hexdigit() && i + 1 < len && bytes[i + 1].is_ascii_hexdigit() {
+            return true;
         }
     }
 
@@ -2833,29 +2962,6 @@ pub fn format_french_spacing<'a>(text: std::borrow::Cow<'a, str>) -> std::borrow
             }
             i += ch_len;
             continue;
-        }
-
-        if b == b':' {
-            let colon_before = i > 0 && bytes[i - 1] == b':';
-            let colon_after = i + 1 < bytes.len() && bytes[i + 1] == b':';
-            let scheme_after = i + 2 < bytes.len() && bytes[i + 1] == b'/' && bytes[i + 2] == b'/';
-            let alnum_before = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-            let digit_after = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
-            let hex_before = i > 0 && bytes[i - 1].is_ascii_hexdigit();
-            let hex_after = i + 1 < bytes.len() && bytes[i + 1].is_ascii_hexdigit();
-            let bracket_port = is_bracket_port(bytes, i);
-            let line_header = is_line_head_header(bytes, i);
-            if colon_before
-                || colon_after
-                || scheme_after
-                || (alnum_before && digit_after)
-                || (hex_before && hex_after)
-                || bracket_port
-                || line_header
-            {
-                i += 1;
-                continue;
-            }
         }
 
         if matches!(b, b'?' | b'!' | b';' | b':') {
@@ -3512,10 +3618,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_format_french_spacing_markdown_tables() {
+        // Table alignment delimiter lines should never have non-breaking space inserted
+        let table_align = "|:---|:---:|:---|";
+        let formatted = format_french_spacing(std::borrow::Cow::Borrowed(table_align));
+        assert_eq!(formatted, table_align);
+        assert!(matches!(formatted, std::borrow::Cow::Borrowed(_)));
+
+        let table_align_spaces = "| :--- | :---: | ---: |";
+        let formatted_spaces = format_french_spacing(std::borrow::Cow::Borrowed(table_align_spaces));
+        assert_eq!(formatted_spaces, table_align_spaces);
+        assert!(matches!(formatted_spaces, std::borrow::Cow::Borrowed(_)));
+
+        let table_compact = "|:-|-:|";
+        let formatted_compact = format_french_spacing(std::borrow::Cow::Borrowed(table_compact));
+        assert_eq!(formatted_compact, table_compact);
+
+        // Full Markdown table with French text inside cells
+        let md_table = "| Article | Statut | Heure |\n|:---|:---:|---:|\n| Produit A | Disponible : oui | 12:00 |\n";
+        let expected = "| Article | Statut | Heure |\n|:---|:---:|---:|\n| Produit A | Disponible\u{00A0}: oui | 12:00 |\n";
+        let formatted_md = format_french_spacing(std::borrow::Cow::Borrowed(md_table));
+        assert_eq!(formatted_md, expected);
+    }
+
+    #[test]
+    fn test_format_french_spacing_time_ratio_scope() {
+        // Time and ratio formats
+        let time_str = "Rendez-vous à 12:00 ou 16:30.";
+        let formatted_time = format_french_spacing(std::borrow::Cow::Borrowed(time_str));
+        assert_eq!(formatted_time, time_str);
+
+        let ratio_str = "Format d'image 16:9 ou 4:3.";
+        let formatted_ratio = format_french_spacing(std::borrow::Cow::Borrowed(ratio_str));
+        assert_eq!(formatted_ratio, ratio_str);
+
+        let ratio_spaces = "Le ratio est de 16 : 9.";
+        let formatted_ratio_spaces = format_french_spacing(std::borrow::Cow::Borrowed(ratio_spaces));
+        assert_eq!(formatted_ratio_spaces, ratio_spaces);
+
+        // Scope operator ::
+        let scope_str = "Utilisez std::sync::Arc pour le partage.";
+        let formatted_scope = format_french_spacing(std::borrow::Cow::Borrowed(scope_str));
+        assert_eq!(formatted_scope, scope_str);
+
+        // Normal colon with text should still get non-breaking space
+        let normal_colon = "Chapitre 1 : Les bases";
+        let formatted_normal = format_french_spacing(std::borrow::Cow::Borrowed(normal_colon));
+        assert_eq!(formatted_normal, "Chapitre 1\u{00A0}: Les bases");
+    }
+
     #[tokio::test]
     async fn test_evict_engine_nonexistent() {
-        if ENGINES.read().is_none() {
-            super::init();
+        {
+            let mut engines = ENGINES.write();
+            if engines.is_none() {
+                *engines = Some(HashMap::new());
+            }
+        }
+        {
+            let mut loading = LOADING.lock();
+            if loading.is_none() {
+                *loading = Some(HashMap::new());
+            }
         }
         super::evict_engine("nonexistent_from", "nonexistent_to").await;
     }

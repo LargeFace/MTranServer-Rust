@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use mtranserver_test::loader::load_regression_cases;
 use mtranserver_test::regression::{
-    default_corpus_path, detect_case_language, load_cases, save_cases, update_cases_file, TestCase,
-    COMMON_LANGUAGES,
+    default_corpus_path, detect_case_language, load_cases, save_cases, update_cases_file,
+    update_cases_file_with_options, TestCase, UpdateOptions, COMMON_LANGUAGES,
 };
 
 fn test_temp_file(prefix: &str) -> std::path::PathBuf {
@@ -168,6 +168,95 @@ async fn test_update_cases_mock() {
             );
         }
     }
+
+    let _ = std::fs::remove_file(&temp_file);
+}
+#[tokio::test]
+async fn test_update_cases_options_filtering_and_pagination() {
+    let temp_file = test_temp_file("regression_options_test");
+
+    let initial_cases = vec![
+        TestCase {
+            lang: "en".into(),
+            detected: String::new(),
+            input: "Hello".into(),
+            output: BTreeMap::new(),
+        },
+        TestCase {
+            lang: "fr".into(),
+            detected: String::new(),
+            input: "Bonjour".into(),
+            output: BTreeMap::new(),
+        },
+        TestCase {
+            lang: "fr".into(),
+            detected: String::new(),
+            input: "Merci beaucoup".into(),
+            output: BTreeMap::new(),
+        },
+        TestCase {
+            lang: "es".into(),
+            detected: String::new(),
+            input: "Hola".into(),
+            output: BTreeMap::new(),
+        },
+    ];
+
+    save_cases(&temp_file, &initial_cases).expect("Failed to save initial cases");
+
+    // 1. Filter by language "fr" with limit 1: only the first "fr" case ("Bonjour") should be updated
+    let count = update_cases_file_with_options(
+        &temp_file,
+        UpdateOptions {
+            use_mock: true,
+            lang: Some("fr".into()),
+            limit: Some(1),
+            offset: None,
+            save_interval: 1,
+        },
+    )
+    .await
+    .expect("Failed to update with lang filter and limit");
+
+    assert_eq!(count, 1);
+
+    let updated = load_cases(&temp_file).expect("Failed to load cases");
+    assert_eq!(updated.len(), 4);
+    // en case is untouched
+    assert!(updated[0].output.is_empty());
+    // first fr case is updated
+    assert_eq!(updated[1].detected, "fr");
+    assert!(!updated[1].output.is_empty());
+    assert_eq!(updated[1].output.get("en").map(String::as_str), Some("[en:Bonjour]"));
+    // second fr case is untouched
+    assert!(updated[2].output.is_empty());
+    // es case is untouched
+    assert!(updated[3].output.is_empty());
+
+    // 2. Filter by "fr" with offset 1: update the second "fr" case ("Merci beaucoup")
+    let count2 = update_cases_file_with_options(
+        &temp_file,
+        UpdateOptions {
+            use_mock: true,
+            lang: Some("fr".into()),
+            limit: None,
+            offset: Some(1),
+            save_interval: 2,
+        },
+    )
+    .await
+    .expect("Failed to update with lang filter and offset");
+
+    assert_eq!(count2, 1);
+
+    let updated2 = load_cases(&temp_file).expect("Failed to load cases");
+    // second fr case is now updated
+    assert_eq!(updated2[2].detected, "fr");
+    assert!(!updated2[2].output.is_empty());
+    assert_eq!(updated2[2].output.get("en").map(String::as_str), Some("[en:Merci beaucoup]"));
+    // en and es remain untouched
+    assert!(updated2[0].output.is_empty());
+    assert!(updated2[3].output.is_empty());
 
     let _ = std::fs::remove_file(&temp_file);
 }
